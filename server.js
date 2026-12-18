@@ -1538,6 +1538,115 @@ app.post("/api/read-invoice", async (req, res) => {
     res.json({ ok: true, kind: hs(out.kind, 30), items, currencies: (Array.isArray(out.currencies) ? out.currencies : []).slice(0, 4).map((c) => hs(c, 6).toUpperCase()), note: hs(out.note, 200) });
   } catch (e) { console.error("read-invoice:", e.message); res.status(500).json({ ok: false, error: "Server error" }); }
 });
+/* ==================================================================
+   CCTV (v82): phones used as shop cameras.
+   A camera phone sends a small picture every ~2 seconds, LOCKED with the
+   shop's own key (the server cannot see it). The owner's phone shows the
+   newest picture of each camera. Events (a sale, a cash count…) keep the
+   pictures of that moment for 7 days.
+   Same shop identity as live sync (shopId + shopKey).
+   ================================================================== */
+const camShops = new Map(); // shopId -> { cams: Map(camId -> {name, last, at, ring:[{at,frame}]}), pending: [] }
+const CAM_MAX = 6, CAM_FRAME_MAX = 160000, CAM_RING_MS = 5 * 60 * 1000, CAM_RING_STEP = 8000, CAM_MARKS_KEEP = 40;
+function camShop(id) { let s = camShops.get(id); if (!s) { s = { cams: new Map(), pending: [], used: Date.now() }; camShops.set(id, s); } s.used = Date.now(); return s; }
+setInterval(() => {
+  const now = Date.now();
+  for (const [id, s] of camShops) {
+    for (const [cid, c] of s.cams) if (now - c.at > 10 * 60 * 1000) s.cams.delete(cid);
+    s.pending = s.pending.filter((m) => now - m.t < 20000);
+    if (!s.cams.size && now - s.used > 10 * 60 * 1000) camShops.delete(id);
+  }
+}, 60000).unref?.();
+const camOk = (b) => b && typeof b.iv === "string" && b.iv.length < 40 && typeof b.data === "string" && b.data.length < CAM_FRAME_MAX;
+async function camAuth(req, res) {
+  const { shopId, shopKey } = req.body || {};
+  const shop = await openSyncShop(shopId, shopKey);
+  if (!shop) { res.status(401).json({ ok: false, error: "Unknown shop" }); return null; }
+  return shopId;
+}
+async function kvSetTtl(key, text, secs) {
+  if (USE_REDIS) return redisCmd(["SET", key, text, "EX", String(secs)]);
+  return kvSet(key, text);
+}
+async function camSaveMark(shopId, m) {
+  await kvSetTtl("ledger-cam:" + shopId + ":m:" + m.id, JSON.stringify({ id: m.id, at: m.at, label: m.label, frames: m.frames }), 7 * 86400);
+  const ik = "ledger-cam:" + shopId + ":idx";
+  let idx = []; try { idx = JSON.parse((await kvGet(ik)) || "[]"); } catch (e) { idx = []; }
+  idx = idx.filter((x) => x.id !== m.id); idx.unshift({ id: m.id, at: m.at });
+  const drop = idx.slice(CAM_MARKS_KEEP); idx = idx.slice(0, CAM_MARKS_KEEP);
+  await kvSetTtl(ik, JSON.stringify(idx), 7 * 86400);
+  for (const d of drop) { try { await kvDel("ledger-cam:" + shopId + ":m:" + d.id); } catch (e) {} }
+}
+// a camera phone sends its newest picture
+app.post("/api/cam/push", async (req, res) => {
+  try {
+    const shopId = await camAuth(req, res); if (!shopId) return;
+    const b = req.body, camId = String(b.camId || "").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 24);
+    if (!camId || !camOk(b.frame) || !camOk(b.name)) return res.status(400).json({ ok: false, error: "Bad request" });
+    const s = camShop(shopId); let c = s.cams.get(camId);
+    if (!c) { if (s.cams.size >= CAM_MAX) return res.status(429).json({ ok: false, error: "Too many cameras" }); c = { ring: [] }; s.cams.set(camId, c); }
+    const now = Date.now();
+    if (c.at && now - c.at < 900) return res.json({ ok: true, slow: true });
+    c.name = b.name; c.last = b.frame; c.at = now;
+    if (!c.ring.length || now - c.ring[c.ring.length - 1].at >= CAM_RING_STEP) c.ring.push({ at: now, frame: b.frame });
+    while (c.ring.length && now - c.ring[0].at > CAM_RING_MS) c.ring.shift();
+    // an event that happened a moment ago also keeps this picture
+    for (const m of s.pending) {
+      if (now - m.t > 15000 || m.frames.filter((f) => f.cam === camId).length >= 2) continue;
+      m.frames.push({ cam: camId, name: c.name, at: now, frame: b.frame });
+      camSaveMark(shopId, m).catch((e) => console.error("cam mark:", e.message));
+    }
+    res.json({ ok: true, cams: s.cams.size });
+  } catch (e) { console.error("cam/push:", e.message); res.status(500).json({ ok: false, error: "Server error" }); }
+});
+// the list of cameras of this shop (online = sent a picture in the last 20 seconds)
+app.post("/api/cam/list", async (req, res) => {
+  try {
+    const shopId = await camAuth(req, res); if (!shopId) return;
+    const s = camShops.get(shopId), now = Date.now();
+    const cams = s ? Array.from(s.cams.entries()).map(([id, c]) => ({ id, name: c.name, at: c.at, online: now - c.at < 20000 })) : [];
+    res.json({ ok: true, cams, now });
+  } catch (e) { res.status(500).json({ ok: false, error: "Server error" }); }
+});
+// the newest picture of one camera (or the one nearest a time, from the last 5 minutes)
+app.post("/api/cam/frame", async (req, res) => {
+  try {
+    const shopId = await camAuth(req, res); if (!shopId) return;
+    const s = camShops.get(shopId), c = s && s.cams.get(String(req.body.camId || ""));
+    if (!c) return res.json({ ok: true, none: true });
+    const at = Number(req.body.at) || 0;
+    if (at && c.ring.length) { const near = c.ring.reduce((a, x) => Math.abs(x.at - at) < Math.abs(a.at - at) ? x : a, c.ring[0]); return res.json({ ok: true, at: near.at, frame: near.frame, name: c.name }); }
+    res.json({ ok: true, at: c.at, frame: c.last, name: c.name, now: Date.now() });
+  } catch (e) { res.status(500).json({ ok: false, error: "Server error" }); }
+});
+// something happened (a sale, a cash count…): keep the pictures of that moment
+app.post("/api/cam/mark", async (req, res) => {
+  try {
+    const shopId = await camAuth(req, res); if (!shopId) return;
+    const s = camShops.get(shopId);
+    if (!s || !s.cams.size || !camOk(req.body.label)) return res.json({ ok: true, kept: 0 });
+    const now = Date.now(), m = { id: now.toString(36) + Math.random().toString(36).slice(2, 6), at: now, t: now, label: req.body.label, frames: [] };
+    for (const [id, c] of s.cams) if (now - c.at < 20000) m.frames.push({ cam: id, name: c.name, at: c.at, frame: c.last });
+    if (!m.frames.length) return res.json({ ok: true, kept: 0 });
+    s.pending.push(m);
+    await camSaveMark(shopId, m);
+    res.json({ ok: true, kept: m.frames.length, id: m.id });
+  } catch (e) { console.error("cam/mark:", e.message); res.status(500).json({ ok: false, error: "Server error" }); }
+});
+// the events kept in the last 7 days (newest first); with id: one event with its pictures
+app.post("/api/cam/marks", async (req, res) => {
+  try {
+    const shopId = await camAuth(req, res); if (!shopId) return;
+    if (req.body.id) {
+      const t = await kvGet("ledger-cam:" + shopId + ":m:" + String(req.body.id).replace(/[^a-z0-9]/g, ""));
+      return res.json({ ok: true, mark: t ? JSON.parse(t) : null });
+    }
+    let idx = []; try { idx = JSON.parse((await kvGet("ledger-cam:" + shopId + ":idx")) || "[]"); } catch (e) { idx = []; }
+    const out = [];
+    for (const x of idx.slice(0, 30)) { const t = await kvGet("ledger-cam:" + shopId + ":m:" + x.id); if (t) { const m = JSON.parse(t); out.push({ id: m.id, at: m.at, label: m.label, n: (m.frames || []).length }); } }
+    res.json({ ok: true, marks: out });
+  } catch (e) { console.error("cam/marks:", e.message); res.status(500).json({ ok: false, error: "Server error" }); }
+});
 app.get("/api/admin/assistant", async (req, res) => {
   if (!adminGuard(req, res)) return;
   try {

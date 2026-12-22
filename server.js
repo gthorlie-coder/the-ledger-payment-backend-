@@ -1547,7 +1547,7 @@ app.post("/api/read-invoice", async (req, res) => {
    Same shop identity as live sync (shopId + shopKey).
    ================================================================== */
 const camShops = new Map(); // shopId -> { cams: Map(camId -> {name, last, at, ring:[{at,frame}]}), pending: [] }
-const CAM_MAX = 6, CAM_FRAME_MAX = 160000, CAM_RING_MS = 5 * 60 * 1000, CAM_RING_STEP = 8000, CAM_MARKS_KEEP = 40;
+const CAM_MAX = 12, CAM_FRAME_MAX = 160000, CAM_RING_MS = 5 * 60 * 1000, CAM_RING_STEP = 8000, CAM_MARKS_KEEP = 40;
 function camShop(id) { let s = camShops.get(id); if (!s) { s = { cams: new Map(), pending: [], used: Date.now() }; camShops.set(id, s); } s.used = Date.now(); return s; }
 setInterval(() => {
   const now = Date.now();
@@ -1558,8 +1558,21 @@ setInterval(() => {
   }
 }, 60000).unref?.();
 const camOk = (b) => b && typeof b.iv === "string" && b.iv.length < 40 && typeof b.data === "string" && b.data.length < CAM_FRAME_MAX;
-async function camAuth(req, res) {
-  const { shopId, shopKey } = req.body || {};
+// v83: the shop's IP-camera bridge box signs in with a camera-only token (it cannot read or change shop data)
+const camBridges = new Map(); // shopId -> { at, status }
+async function camBridgeOk(shopId, camToken) {
+  if (typeof shopId !== "string" || typeof camToken !== "string" || camToken.length < 20 || camToken.length > 100) return false;
+  const want = await kvGet("ledger-cam:" + shopId.replace(/[^a-z0-9]/g, "") + ":bt");
+  if (!want) return false;
+  const got = crypto.createHash("sha256").update(camToken).digest("hex");
+  return want.length === got.length && crypto.timingSafeEqual(Buffer.from(want), Buffer.from(got));
+}
+async function camAuth(req, res, bridgeOk) {
+  const { shopId, shopKey, camToken } = req.body || {};
+  if (bridgeOk && camToken && !shopKey) {
+    if (await camBridgeOk(shopId, camToken)) return shopId;
+    res.status(401).json({ ok: false, error: "Bridge code not valid. Make a new one in the app." }); return null;
+  }
   const shop = await openSyncShop(shopId, shopKey);
   if (!shop) { res.status(401).json({ ok: false, error: "Unknown shop" }); return null; }
   return shopId;
@@ -1580,7 +1593,7 @@ async function camSaveMark(shopId, m) {
 // a camera phone sends its newest picture
 app.post("/api/cam/push", async (req, res) => {
   try {
-    const shopId = await camAuth(req, res); if (!shopId) return;
+    const shopId = await camAuth(req, res, true); if (!shopId) return;
     const b = req.body, camId = String(b.camId || "").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 24);
     if (!camId || !camOk(b.frame) || !camOk(b.name)) return res.status(400).json({ ok: false, error: "Bad request" });
     const s = camShop(shopId); let c = s.cams.get(camId);
@@ -1605,7 +1618,8 @@ app.post("/api/cam/list", async (req, res) => {
     const shopId = await camAuth(req, res); if (!shopId) return;
     const s = camShops.get(shopId), now = Date.now();
     const cams = s ? Array.from(s.cams.entries()).map(([id, c]) => ({ id, name: c.name, at: c.at, online: now - c.at < 20000 })) : [];
-    res.json({ ok: true, cams, now });
+    const br = camBridges.get(shopId);
+    res.json({ ok: true, cams, now, bridge: br ? { at: br.at, online: now - br.at < 90000, status: br.status } : null });
   } catch (e) { res.status(500).json({ ok: false, error: "Server error" }); }
 });
 // the newest picture of one camera (or the one nearest a time, from the last 5 minutes)
@@ -1646,6 +1660,44 @@ app.post("/api/cam/marks", async (req, res) => {
     for (const x of idx.slice(0, 30)) { const t = await kvGet("ledger-cam:" + shopId + ":m:" + x.id); if (t) { const m = JSON.parse(t); out.push({ id: m.id, at: m.at, label: m.label, n: (m.frames || []).length }); } }
     res.json({ ok: true, marks: out });
   } catch (e) { console.error("cam/marks:", e.message); res.status(500).json({ ok: false, error: "Server error" }); }
+});
+
+// owner: make (or replace) the bridge code's token. Only its hash is kept.
+app.post("/api/cam/bridge-token", async (req, res) => {
+  try {
+    const shopId = await camAuth(req, res); if (!shopId) return;
+    const h = String(req.body.tokenHash || "");
+    if (!/^[a-f0-9]{64}$/.test(h)) return res.status(400).json({ ok: false, error: "Bad request" });
+    await kvSet("ledger-cam:" + shopId + ":bt", h);
+    res.json({ ok: true });
+  } catch (e) { console.error("cam/bridge-token:", e.message); res.status(500).json({ ok: false, error: "Server error" }); }
+});
+// owner: save the list of IP cameras (locked with the camera key; it holds camera passwords)
+app.post("/api/cam/config", async (req, res) => {
+  try {
+    const shopId = await camAuth(req, res); if (!shopId) return;
+    const c = req.body.config;
+    if (!c || typeof c.iv !== "string" || typeof c.data !== "string" || c.data.length > 40000) return res.status(400).json({ ok: false, error: "Bad request" });
+    await kvSet("ledger-cam:" + shopId + ":cfg", JSON.stringify({ iv: c.iv, data: c.data, at: Date.now() }));
+    res.json({ ok: true });
+  } catch (e) { console.error("cam/config:", e.message); res.status(500).json({ ok: false, error: "Server error" }); }
+});
+// bridge: read the camera list, and say how each camera is doing
+app.post("/api/cam/config-get", async (req, res) => {
+  try {
+    const shopId = await camAuth(req, res, true); if (!shopId) return;
+    const t = await kvGet("ledger-cam:" + shopId + ":cfg");
+    res.json({ ok: true, config: t ? JSON.parse(t) : null });
+  } catch (e) { res.status(500).json({ ok: false, error: "Server error" }); }
+});
+app.post("/api/cam/bridge-ping", async (req, res) => {
+  try {
+    const shopId = await camAuth(req, res, true); if (!shopId) return;
+    const st = req.body.status;
+    if (camBridges.size > 5000 && !camBridges.has(shopId)) return res.json({ ok: true });
+    camBridges.set(shopId, { at: Date.now(), status: st && typeof st.iv === "string" && typeof st.data === "string" && st.data.length < 8000 ? st : null });
+    res.json({ ok: true });
+  } catch (e) { res.status(500).json({ ok: false, error: "Server error" }); }
 });
 app.get("/api/admin/assistant", async (req, res) => {
   if (!adminGuard(req, res)) return;
